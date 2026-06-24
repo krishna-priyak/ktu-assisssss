@@ -263,18 +263,99 @@ body {
     color: var(--text-secondary);
 }
 
-/* Formatting markdown-like elements if needed */
-.content p {
-    margin-bottom: 10px;
+/* Formatting markdown-like elements inside Chat & Modals */
+.content h1, .preview-container h1,
+.content h2, .preview-container h2,
+.content h3, .preview-container h3,
+.content h4, .preview-container h4 {
+    margin-top: 15px;
+    margin-bottom: 8px;
+    color: var(--accent-color);
+    font-weight: 600;
 }
-.content p:last-child {
+
+.content h1, .preview-container h1 { font-size: 1.3rem; }
+.content h2, .preview-container h2 { font-size: 1.15rem; border-bottom: 1px solid var(--border-color); padding-bottom: 4px; }
+.content h3, .preview-container h3 { font-size: 1.05rem; }
+.content h4, .preview-container h4 { font-size: 1rem; }
+
+.content p, .preview-container p {
+    margin-bottom: 12px;
+    line-height: 1.6;
+}
+.content p:last-child, .preview-container p:last-child {
     margin-bottom: 0;
 }
-.content code {
-    background-color: rgba(255,255,255,0.1);
-    padding: 2px 4px;
+
+.content ul, .preview-container ul,
+.content ol, .preview-container ol {
+    margin-bottom: 12px;
+    padding-left: 20px;
+}
+
+.content li, .preview-container li {
+    margin-bottom: 6px;
+    line-height: 1.5;
+}
+
+.content strong, .preview-container strong {
+    color: #ffffff;
+    font-weight: 600;
+}
+
+.content blockquote, .preview-container blockquote {
+    border-left: 3px solid var(--accent-color);
+    padding-left: 15px;
+    color: var(--text-secondary);
+    margin: 10px 0;
+    font-style: italic;
+}
+
+.content pre, .preview-container pre {
+    background-color: #161b22;
+    border: 1px solid var(--border-color);
+    border-radius: 6px;
+    padding: 12px;
+    overflow-x: auto;
+    margin-bottom: 12px;
+}
+
+.content code, .preview-container code {
+    background-color: rgba(255, 255, 255, 0.08);
+    padding: 2px 5px;
     border-radius: 4px;
-    font-family: monospace;
+    font-family: 'Courier New', Courier, monospace;
+    font-size: 0.9em;
+}
+
+.content pre code, .preview-container pre code {
+    background-color: transparent;
+    padding: 0;
+    font-size: 0.95em;
+    color: #e6edf3;
+}
+
+/* Custom Scrollbars */
+::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+}
+::-webkit-scrollbar-track {
+    background: var(--bg-color);
+}
+::-webkit-scrollbar-thumb {
+    background: var(--border-color);
+    border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+    background: var(--text-secondary);
+}
+
+/* Danger Button Outline */
+.danger-btn:hover {
+    border-color: var(--danger-color) !important;
+    background-color: rgba(248, 81, 73, 0.1) !important;
+    color: var(--danger-color) !important;
 }
 
 /* Modal Styles */
@@ -341,9 +422,65 @@ body {
     color: var(--accent-color);
 }
 
-#answer-key-textarea {
+/* Modal Tabs */
+.modal-tabs {
+    display: flex;
+    gap: 8px;
+    margin-bottom: 15px;
+    border-bottom: 1px solid var(--border-color);
+    padding-bottom: 8px;
+}
+
+.tab-btn {
+    background: transparent;
+    border: none;
+    color: var(--text-secondary);
+    padding: 8px 16px;
+    font-family: inherit;
+    font-size: 0.9rem;
+    font-weight: 500;
+    cursor: pointer;
+    border-radius: 6px;
+    transition: all 0.2s ease;
+}
+
+.tab-btn:hover {
+    color: var(--text-primary);
+    background: rgba(255, 255, 255, 0.05);
+}
+
+.tab-btn.active {
+    color: var(--accent-color);
+    background: rgba(88, 166, 255, 0.1);
+}
+
+.tab-pane {
+    flex-grow: 1;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+}
+
+.tab-pane.hidden {
+    display: none !important;
+}
+
+.preview-container {
+    flex-grow: 1;
+    background: var(--assistant-msg-bg);
+    color: var(--text-primary);
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+    padding: 20px;
+    overflow-y: auto;
+    font-size: 1rem;
+    line-height: 1.6;
+}
+
+#answer-key-textarea, #evaluation-textarea {
     flex-grow: 1;
     width: 100%;
+    height: 100%;
     background: var(--assistant-msg-bg);
     color: var(--text-primary);
     border: 1px solid var(--border-color);
@@ -355,7 +492,7 @@ body {
     line-height: 1.5;
 }
 
-#answer-key-textarea:focus {
+#answer-key-textarea:focus, #evaluation-textarea:focus {
     outline: none;
     border-color: var(--accent-color);
 }

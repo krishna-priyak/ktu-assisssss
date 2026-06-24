@@ -2,12 +2,8 @@ Flask
 python-dotenv
 langchain
 langchain-community
-faiss-cpu
+chromadb
 sentence-transformers
 requests
 pypdf
-torch
-torchvision
 fpdf
-transformers
-accelerate

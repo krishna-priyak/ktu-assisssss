@@ -1,25 +1,37 @@
-from langchain_community.vectorstores import FAISS
+from langchain_community.vectorstores import Chroma
 from langchain_community.embeddings import HuggingFaceEmbeddings
-from transformers import pipeline
-import torch
+import requests
+import sys
 
-print("Loading Hugging Face model (Qwen2.5-1.5B-Instruct)...")
-try:
-    device_id = 0 if torch.cuda.is_available() else -1
-    hf_pipeline = pipeline(
-        "text-generation",
-        model="Qwen/Qwen2.5-1.5B-Instruct",
-        device=device_id,
-        torch_dtype=torch.float32 if device_id == -1 else torch.bfloat16
-    )
-    print("Hugging Face model loaded successfully.")
-except Exception as e:
-    print(f"Error loading Hugging Face model: {e}")
-    hf_pipeline = None
+OLLAMA_BASE_URL = "http://localhost:11434"
+CHAT_MODEL = "gemma2:2b"
+
+def generate_chat_response(prompt):
+    url = f"{OLLAMA_BASE_URL}/api/generate"
+    payload = {
+        "model": CHAT_MODEL,
+        "prompt": prompt,
+        "stream": False
+    }
+    try:
+        response = requests.post(url, json=payload, timeout=60)
+        response.raise_for_status()
+        data = response.json()
+        if "response" in data:
+            return data["response"].strip()
+        else:
+            raise ValueError("Malformed response from Ollama API: 'response' key missing.")
+    except requests.exceptions.ConnectionError:
+        print("\nError: Failed to connect to Ollama. Is it running?")
+        sys.exit(1)
+    except Exception as e:
+        print(f"\nError: {e}")
+        return "Failed to generate response."
 
 # ==========================
 # LOAD EMBEDDING MODEL
 # ==========================
+print("Loading embeddings...")
 embeddings = HuggingFaceEmbeddings(
     model_name="sentence-transformers/all-MiniLM-L6-v2"
 )
@@ -27,22 +39,32 @@ embeddings = HuggingFaceEmbeddings(
 # ==========================
 # LOAD VECTOR DATABASE
 # ==========================
-vector_store = FAISS.load_local(
-    "vector_db",
-    embeddings,
-    allow_dangerous_deserialization=True
-)
+print("Loading vector database (Chroma)...")
+try:
+    vector_store = Chroma(
+        persist_directory="chroma_db",
+        embedding_function=embeddings
+    )
+except Exception as e:
+    print(f"Error loading vector DB: {e}")
+    sys.exit(1)
 
-print("\nIndustrial Safety RAG Chatbot Started!")
+print("\nIndustrial Safety RAG Chatbot Started (Ollama gemma2:2b)!")
 print("Type 'exit' to quit.\n")
 
 while True:
-
-    question = input("You: ")
+    try:
+        question = input("You: ")
+    except KeyboardInterrupt:
+        print("\nGoodbye!")
+        break
 
     if question.lower() == "exit":
         print("Goodbye!")
         break
+
+    if not question.strip():
+        continue
 
     # Retrieve relevant chunks
     docs = vector_store.similarity_search(
@@ -55,43 +77,24 @@ while True:
         doc.page_content for doc in docs
     )
 
-    # Debug (optional)
-    print("\nRetrieved Documents:", len(docs))
+    prompt = f"""You are an educational assistant.
 
-    prompt = f"""
-You are an Industrial Safety Engineering Assistant.
+Answer ONLY from the provided textbook context.
 
-Use the provided notes to answer the user's question.
+If the answer is not found in the textbook context, respond exactly:
+"I could not find this information in the selected textbook."
 
-NOTES:
+Do not use external knowledge.
+
+TEXTBOOK CONTEXT:
 {context}
 
 QUESTION:
 {question}
 
-RULES:
-1. Answer only from the notes.
-2. If related information exists, use it to form the answer.
-3. Keep the answer clear and concise.
-4. Only say "I could not find the answer in the notes" if absolutely nothing relevant is present.
-
 ANSWER:
 """
 
-    try:
-        messages = [
-            {"role": "system", "content": "You are a helpful academic assistant."},
-            {"role": "user", "content": prompt}
-        ]
-        response = hf_pipeline(messages, max_new_tokens=1024)
-        response_text = response[0]["generated_text"][-1]["content"].strip()
-
-        print("\nBot:")
-        print(response_text)
-        print()
-
-    except Exception as e:
-
-        print("\nError:")
-        print(e)
-        print()
+    print("Thinking...")
+    response_text = generate_chat_response(prompt)
+    print(f"\nBot:\n{response_text}\n")

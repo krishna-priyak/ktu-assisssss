@@ -1,7 +1,7 @@
 from pypdf import PdfReader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_community.embeddings import HuggingFaceEmbeddings
-from langchain_community.vectorstores import FAISS
+from langchain_community.vectorstores import Chroma
 
 import os
 
@@ -36,11 +36,10 @@ embeddings = HuggingFaceEmbeddings(
     model_name="sentence-transformers/all-MiniLM-L6-v2"
 )
 
-vector_store = FAISS.from_texts(
+vector_store = Chroma.from_texts(
     chunks,
-    embedding=embeddings
+    embedding=embeddings,
+    persist_directory="chroma_db"
 )
-
-vector_store.save_local("vector_db")
 
 print("Vector Database Created Successfully!")

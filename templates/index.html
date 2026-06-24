@@ -7,6 +7,7 @@
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
     <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+    <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
 </head>
 <body>
     <div class="app-container">
@@ -17,12 +18,16 @@
                     <i class="fa-solid fa-graduation-cap"></i>
                     <h2>KTU Assistant</h2>
                 </div>
-                <p class="subtitle"> Notes Chatbot</p>
+                <p class="subtitle">Notes Chatbot</p>
             </div>
             <div class="sidebar-actions">
                 <button id="clear-btn" class="action-btn">
                     <i class="fa-solid fa-trash-can"></i>
                     <span>Clear Chat</span>
+                </button>
+                <button id="clear-db-btn" class="action-btn danger-btn" style="margin-top: 10px; margin-bottom: 10px;">
+                    <i class="fa-solid fa-eraser"></i>
+                    <span>Clear Knowledge Base</span>
                 </button>
                 <div class="upload-container">
                     <input type="file" id="pdf-upload" accept=".pdf" multiple hidden>
@@ -87,8 +92,14 @@
                 <button id="close-modal-btn" class="close-btn"><i class="fa-solid fa-xmark"></i></button>
             </div>
             <div class="modal-body">
-                <p>You can edit the answer key below before downloading.</p>
-                <textarea id="answer-key-textarea"></textarea>
+                <div class="modal-tabs">
+                    <button class="tab-btn active" data-tab="preview" data-modal="review">Preview</button>
+                    <button class="tab-btn" data-tab="edit" data-modal="review">Edit</button>
+                </div>
+                <div id="answer-key-preview" class="tab-pane preview-container markdown-body"></div>
+                <div id="answer-key-edit-pane" class="tab-pane hidden">
+                    <textarea id="answer-key-textarea"></textarea>
+                </div>
             </div>
             <div class="modal-footer">
                 <button id="download-pdf-btn" class="primary-btn"><i class="fa-solid fa-download"></i> Download PDF</button>
@@ -104,8 +115,14 @@
                 <button id="close-eval-modal-btn" class="close-btn"><i class="fa-solid fa-xmark"></i></button>
             </div>
             <div class="modal-body">
-                <p>Review the generated evaluation and feedback before downloading.</p>
-                <textarea id="evaluation-textarea"></textarea>
+                <div class="modal-tabs">
+                    <button class="tab-btn active" data-tab="preview" data-modal="evaluation">Preview</button>
+                    <button class="tab-btn" data-tab="edit" data-modal="evaluation">Edit</button>
+                </div>
+                <div id="evaluation-preview" class="tab-pane preview-container markdown-body"></div>
+                <div id="evaluation-edit-pane" class="tab-pane hidden">
+                    <textarea id="evaluation-textarea"></textarea>
+                </div>
             </div>
             <div class="modal-footer">
                 <button id="download-eval-pdf-btn" class="primary-btn"><i class="fa-solid fa-download"></i> Download PDF</button>

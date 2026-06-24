@@ -141,8 +141,21 @@ document.addEventListener('DOMContentLoaded', () => {
 
             if (response.ok) {
                 appendMessage('assistant', `✅ Finished generating the answer key! Review it in the pop-up window.`);
-                // Show modal and populate text
+                // Show modal, populate text and preview
                 answerKeyTextarea.value = data.response;
+                if (typeof marked !== 'undefined') {
+                    document.getElementById('answer-key-preview').innerHTML = marked.parse(data.response);
+                } else {
+                    document.getElementById('answer-key-preview').innerText = data.response;
+                }
+                
+                // Reset active tab to Preview
+                const modalBody = reviewModal.querySelector('.modal-body');
+                modalBody.querySelectorAll('.tab-btn').forEach(btn => btn.classList.remove('active'));
+                modalBody.querySelector('[data-tab="preview"]').classList.add('active');
+                document.getElementById('answer-key-preview').classList.remove('hidden');
+                document.getElementById('answer-key-edit-pane').classList.add('hidden');
+                
                 reviewModal.classList.remove('hidden');
             } else {
                 appendMessage('assistant', `❌ Error: ${data.response}`);
@@ -171,7 +184,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 headers: {
                     'Content-Type': 'application/json'
                 },
-                body: JSON.stringify({ content: content })
+                body: JSON.stringify({ content: content, filename: 'Answer_Key.pdf' })
             });
 
             if (response.ok) {
@@ -244,7 +257,21 @@ document.addEventListener('DOMContentLoaded', () => {
 
             if (response.ok) {
                 appendMessage('assistant', `✅ Finished evaluating the answer sheet! Review the report in the pop-up window.`);
+                // Show modal, populate text and preview
                 evaluationTextarea.value = data.response;
+                if (typeof marked !== 'undefined') {
+                    document.getElementById('evaluation-preview').innerHTML = marked.parse(data.response);
+                } else {
+                    document.getElementById('evaluation-preview').innerText = data.response;
+                }
+                
+                // Reset active tab to Preview
+                const modalBody = evaluationModal.querySelector('.modal-body');
+                modalBody.querySelectorAll('.tab-btn').forEach(btn => btn.classList.remove('active'));
+                modalBody.querySelector('[data-tab="preview"]').classList.add('active');
+                document.getElementById('evaluation-preview').classList.remove('hidden');
+                document.getElementById('evaluation-edit-pane').classList.add('hidden');
+                
                 evaluationModal.classList.remove('hidden');
             } else {
                 appendMessage('assistant', `❌ Error: ${data.response}`);
@@ -273,7 +300,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 headers: {
                     'Content-Type': 'application/json'
                 },
-                body: JSON.stringify({ content: content })
+                body: JSON.stringify({ content: content, filename: 'Evaluation_Report.pdf' })
             });
 
             if (response.ok) {
@@ -301,14 +328,32 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     });
 
+    // Configure marked to handle line breaks like Github Flavored Markdown
+    if (typeof marked !== 'undefined') {
+        marked.setOptions({
+            breaks: true,
+            gfm: true
+        });
+    }
+
     function appendMessage(role, content) {
         const messageDiv = document.createElement('div');
         messageDiv.className = `message ${role}`;
         
         const iconClass = role === 'user' ? 'fa-user' : 'fa-robot';
         
-        // Basic markdown-to-html for line breaks (since gemini returns text with newlines)
-        const formattedContent = content.replace(/\n/g, '<br>');
+        let formattedContent;
+        if (role === 'user') {
+            const div = document.createElement('div');
+            div.innerText = content;
+            formattedContent = div.innerHTML.replace(/\n/g, '<br>');
+        } else {
+            if (typeof marked !== 'undefined') {
+                formattedContent = marked.parse(content);
+            } else {
+                formattedContent = content.replace(/\n/g, '<br>');
+            }
+        }
 
         messageDiv.innerHTML = `
             <div class="avatar"><i class="fa-solid ${iconClass}"></i></div>
@@ -351,4 +396,84 @@ document.addEventListener('DOMContentLoaded', () => {
     function scrollToBottom() {
         chatMessages.scrollTop = chatMessages.scrollHeight;
     }
+
+    // Clear Knowledge Base Logic
+    const clearDbBtn = document.getElementById('clear-db-btn');
+    if (clearDbBtn) {
+        clearDbBtn.addEventListener('click', async () => {
+            if (!confirm("Are you sure you want to clear the knowledge base? This will delete the loaded textbooks from the database.")) {
+                return;
+            }
+            
+            appendMessage('assistant', "Clearing knowledge base... Please wait.");
+            const typingId = showTypingIndicator();
+            
+            try {
+                const response = await fetch('/clear_db', {
+                    method: 'POST'
+                });
+                
+                const data = await response.json();
+                removeElement(typingId);
+                
+                if (response.ok) {
+                    appendMessage('assistant', `✅ ${data.response}`);
+                } else {
+                    appendMessage('assistant', `❌ Error: ${data.response}`);
+                }
+            } catch (error) {
+                console.error('Error clearing database:', error);
+                removeElement(typingId);
+                appendMessage('assistant', '❌ Sorry, there was an error clearing the database.');
+            }
+        });
+    }
+
+    // Modal tab switching logic
+    document.querySelectorAll('.tab-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+            const tabName = btn.getAttribute('data-tab');
+            const modalName = btn.getAttribute('data-modal');
+            
+            const modalBody = btn.closest('.modal-body');
+            modalBody.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+            btn.classList.add('active');
+            
+            if (modalName === 'review') {
+                const previewPane = document.getElementById('answer-key-preview');
+                const editPane = document.getElementById('answer-key-edit-pane');
+                const textarea = document.getElementById('answer-key-textarea');
+                
+                if (tabName === 'preview') {
+                    if (typeof marked !== 'undefined') {
+                        previewPane.innerHTML = marked.parse(textarea.value);
+                    } else {
+                        previewPane.innerText = textarea.value;
+                    }
+                    previewPane.classList.remove('hidden');
+                    editPane.classList.add('hidden');
+                } else {
+                    editPane.classList.remove('hidden');
+                    previewPane.classList.add('hidden');
+                }
+            } else if (modalName === 'evaluation') {
+                const previewPane = document.getElementById('evaluation-preview');
+                const editPane = document.getElementById('evaluation-edit-pane');
+                const textarea = document.getElementById('evaluation-textarea');
+                
+                if (tabName === 'preview') {
+                    if (typeof marked !== 'undefined') {
+                        previewPane.innerHTML = marked.parse(textarea.value);
+                    } else {
+                        previewPane.innerText = textarea.value;
+                    }
+                    previewPane.classList.remove('hidden');
+                    editPane.classList.add('hidden');
+                } else {
+                    editPane.classList.remove('hidden');
+                    previewPane.classList.add('hidden');
+                }
+            }
+        });
+    });
 });

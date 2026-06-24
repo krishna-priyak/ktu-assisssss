@@ -1,286 +1,450 @@
-from flask import Flask, render_template, request, jsonify, send_file
+from flask import Flask, render_template, request, jsonify, send_file, session
 import io
 import re
+import uuid
+import shutil
+import time
 from fpdf import FPDF
-from langchain_community.vectorstores import FAISS
+from langchain_community.vectorstores import Chroma
 from langchain_community.embeddings import HuggingFaceEmbeddings
 import requests
 import os
 from dotenv import load_dotenv
 from pypdf import PdfReader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
-from transformers import pipeline
-import torch
+
+
+def extract_questions_from_text(text):
+    """
+    Multi-strategy question extractor — robust against small LLM formatting.
+
+    Strategy 1: Direct regex — looks for numbered questions like:
+      1. Question text     or    Q1:    or    1)   etc.
+    This works without calling the LLM at all.
+
+    Strategy 2 (fallback): Ask the LLM to output a simple numbered list,
+    then split on newlines instead of a custom delimiter.
+    """
+    # ── Strategy 1: Regex-based direct extraction ──────────────────────────
+    # Match lines that start with a question number (1. / 1) / Q1. / Q1: )
+    # followed by at least 10 characters of content.
+    pattern = re.compile(
+        r'^(?:Q\s*)?(?P<num>\d{1,2})[.):]\s*(?P<qtext>.{10,})',
+        re.MULTILINE
+    )
+    matches = pattern.findall(text)
+    if matches:
+        questions = []
+        for _, qtext in matches:
+            # Try to find marks in brackets like [3 Marks] or (14 marks)
+            marks_match = re.search(r'[\[(](\d+)\s*[Mm]arks?[)\]]', qtext)
+            if marks_match:
+                marks = marks_match.group(1)
+                qtext_clean = qtext
+            else:
+                marks = "?"
+                qtext_clean = qtext
+            questions.append(f"[{marks} Marks] {qtext_clean.strip()}")
+        if questions:
+            return questions, None  # (questions, error)
+
+    # ── Strategy 2: LLM numbered-list extraction ────────────────────────────
+    return None, "regex"  # Signal caller to try LLM
 
 # Load environment variables from .env file
 load_dotenv()
 
 app = Flask(__name__)
+app.secret_key = os.environ.get("FLASK_SECRET_KEY", os.urandom(24))
 
-print("Loading Hugging Face model (Qwen2.5-1.5B-Instruct)...")
-try:
-    device_id = 0 if torch.cuda.is_available() else -1
-    hf_pipeline = pipeline(
-        "text-generation",
-        model="Qwen/Qwen2.5-1.5B-Instruct",
-        device=device_id,
-        torch_dtype=torch.float32 if device_id == -1 else torch.bfloat16
-    )
-    print("Hugging Face model loaded successfully.")
-except Exception as e:
-    print(f"Error loading Hugging Face model: {e}")
-    hf_pipeline = None
+# Ollama configuration
+OLLAMA_BASE_URL = "http://localhost:11434"
+CHAT_MODEL = "gemma2:2b"
+EVALUATION_MODEL = "gemma2:2b"
 
-def generate_with_local_model(prompt):
-    if not hf_pipeline:
-        raise Exception("Model is not loaded.")
+# Fallback message used across all grounded prompts
+NOT_IN_NOTES = "This information is not available in the uploaded notes."
+
+# Cache embeddings globally (one-time load on startup)
+print("Initializing global embeddings model...")
+global_embeddings = HuggingFaceEmbeddings(
+    model_name="sentence-transformers/all-MiniLM-L6-v2"
+)
+print("Embeddings model ready.")
+
+# Chroma DB collection cache — keyed by user session_id to ensure isolation
+chroma_cache = {}
+
+
+# --------------------------------------------------------------------------- #
+# Session helpers
+# --------------------------------------------------------------------------- #
+
+def get_user_session_id():
+    """Return the unique session ID for this browser session, creating one if needed."""
+    if 'session_id' not in session:
+        session['session_id'] = str(uuid.uuid4())
+    return session['session_id']
+
+
+def get_db_dir():
+    """Return the filesystem path of this session's Chroma database directory."""
+    return f"chroma_db_{get_user_session_id()}"
+
+
+def get_chroma_db():
+    """Load (or create) the session-isolated Chroma DB for the current user."""
+    session_id = get_user_session_id()
+    if session_id not in chroma_cache:
+        db_dir = get_db_dir()
+        chroma_cache[session_id] = Chroma(
+            persist_directory=db_dir,
+            embedding_function=global_embeddings
+        )
+    return chroma_cache[session_id]
+
+
+def session_has_db():
+    """Return True only if this session has a real Chroma database on disk."""
+    return os.path.exists(get_db_dir())
+
+
+# --------------------------------------------------------------------------- #
+# Ollama helpers
+# --------------------------------------------------------------------------- #
+
+def generate_chat_response(prompt):
+    url = f"{OLLAMA_BASE_URL}/api/generate"
+    payload = {"model": CHAT_MODEL, "prompt": prompt, "stream": False}
     try:
-        messages = [
-            {"role": "system", "content": "You are a helpful academic assistant."},
-            {"role": "user", "content": prompt}
-        ]
-        response = hf_pipeline(messages, max_new_tokens=1024)
-        return response[0]["generated_text"][-1]["content"].strip()
+        response = requests.post(url, json=payload, timeout=120)
+        response.raise_for_status()
+        data = response.json()
+        if "response" in data:
+            return data["response"].strip()
+        raise ValueError("Malformed response from Ollama: 'response' key missing.")
+    except requests.exceptions.Timeout:
+        print("Error: Ollama chat generation timed out.")
+        raise Exception("Ollama chat generation timed out. Please try again.")
+    except requests.exceptions.ConnectionError:
+        print("Error: Cannot connect to Ollama.")
+        raise Exception("Cannot connect to Ollama. Is it running?")
     except Exception as e:
-        print(f"Model generation error: {e}")
-        raise Exception(f"Failed to generate text: {e}")
+        print(f"Chat generation error: {e}")
+        raise Exception(f"Failed to generate chat response: {e}")
 
-def load_vector_db():
-    print("Loading vector database...")
-    embeddings = HuggingFaceEmbeddings(
-        model_name="sentence-transformers/all-MiniLM-L6-v2"
-    )
-    vector_store = FAISS.load_local(
-        "vector_db",
-        embeddings,
-        allow_dangerous_deserialization=True
-    )
-    return vector_store
 
-try:
-    vector_store = load_vector_db()
-    print("Vector database loaded successfully.")
-except Exception as e:
-    print(f"Error loading vector DB: {e}")
-    vector_store = None
+def generate_evaluation_response(prompt):
+    url = f"{OLLAMA_BASE_URL}/api/generate"
+    payload = {"model": EVALUATION_MODEL, "prompt": prompt, "stream": False}
+    try:
+        response = requests.post(url, json=payload, timeout=300)
+        response.raise_for_status()
+        data = response.json()
+        if "response" in data:
+            return data["response"].strip()
+        raise ValueError("Malformed response from Ollama: 'response' key missing.")
+    except requests.exceptions.Timeout:
+        print("Error: Ollama evaluation generation timed out.")
+        raise Exception("Ollama evaluation generation timed out. Please try again.")
+    except requests.exceptions.ConnectionError:
+        print("Error: Cannot connect to Ollama.")
+        raise Exception("Cannot connect to Ollama. Is it running?")
+    except Exception as e:
+        print(f"Evaluation generation error: {e}")
+        raise Exception(f"Failed to generate evaluation response: {e}")
+
+
+# --------------------------------------------------------------------------- #
+# Startup validation
+# --------------------------------------------------------------------------- #
+
+def verify_ollama():
+    print("Verifying Ollama server and required models...")
+    try:
+        response = requests.get(f"{OLLAMA_BASE_URL}/api/tags", timeout=5)
+        if response.status_code == 200:
+            models = response.json().get("models", [])
+            model_names = [m.get("name", "") for m in models]
+            has_gemma = any("gemma2:2b" in n for n in model_names)
+            if has_gemma:
+                print("Ollama verified. Model 'gemma2:2b' is available.")
+            else:
+                print("WARNING: gemma2:2b not found. Run: ollama pull gemma2:2b")
+        else:
+            print(f"Ollama API returned status {response.status_code}.")
+    except Exception:
+        print("Ollama server is not running. Start it with: ollama serve")
+
+
+verify_ollama()
+
+
+# --------------------------------------------------------------------------- #
+# Routes
+# --------------------------------------------------------------------------- #
+
+@app.route("/")
+def index():
+    # Ensure the session is initialised on first visit
+    get_user_session_id()
+    return render_template("index.html")
+
 
 @app.route("/upload", methods=["POST"])
 def upload_files():
-    global vector_store
-    
     if 'files' not in request.files:
-        return jsonify({"response": "No file part"}), 400
-        
+        return jsonify({"response": "No file part in the request."}), 400
+
     files = request.files.getlist('files')
-    
     if not files or files[0].filename == '':
-        return jsonify({"response": "No selected file"}), 400
-        
+        return jsonify({"response": "No files selected."}), 400
+
     all_text = ""
-    
     try:
         for file in files:
-            if file and file.filename.endswith('.pdf'):
+            if file and file.filename.lower().endswith('.pdf'):
                 reader = PdfReader(file)
                 for page in reader.pages:
                     text = page.extract_text()
                     if text:
                         all_text += text
-                        
-        if not all_text:
-            return jsonify({"response": "Could not extract text from the provided PDFs."}), 400
-            
-        # Larger chunk size for faster processing
+
+        if not all_text.strip():
+            return jsonify({"response": "Could not extract text from the provided PDFs. "
+                                        "Please ensure the files are text-based (not scanned images)."}), 400
+
         text_splitter = RecursiveCharacterTextSplitter(
             chunk_size=1500,
             chunk_overlap=200
         )
-        
         chunks = text_splitter.split_text(all_text)
-        
-        embeddings = HuggingFaceEmbeddings(
-            model_name="sentence-transformers/all-MiniLM-L6-v2"
-        )
-        
-        # Replace global vector store with the new one
-        vector_store = FAISS.from_texts(
+
+        session_id = get_user_session_id()
+        db_dir = get_db_dir()
+
+        # Evict any cached handle so a fresh DB is built
+        if session_id in chroma_cache:
+            del chroma_cache[session_id]
+
+        # Build a fresh session-isolated Chroma collection
+        vector_store = Chroma.from_texts(
             chunks,
-            embedding=embeddings
+            embedding=global_embeddings,
+            persist_directory=db_dir
         )
-        
-        # Optionally save to disk to persist
-        vector_store.save_local("vector_db")
-        
-        return jsonify({"response": f"Successfully processed {len(files)} files and built knowledge base."}), 200
-        
+        chroma_cache[session_id] = vector_store
+
+        return jsonify({"response": f"Successfully processed {len(files)} file(s) "
+                                    f"and built your private knowledge base."}), 200
+
     except Exception as e:
         return jsonify({"response": f"Error processing PDFs: {str(e)}"}), 500
 
-@app.route("/")
-def index():
-    return render_template("index.html")
+
+@app.route("/clear_db", methods=["POST"])
+def clear_db():
+    session_id = get_user_session_id()
+    db_dir = get_db_dir()
+    try:
+        # Drop the Chroma collection if an in-memory handle exists
+        if session_id in chroma_cache:
+            try:
+                chroma_cache[session_id].delete_collection()
+            except Exception as ex:
+                print(f"Warning: could not delete Chroma collection: {ex}")
+            del chroma_cache[session_id]
+
+        # Remove the persisted directory for this session only
+        if os.path.exists(db_dir):
+            for attempt in range(3):
+                try:
+                    shutil.rmtree(db_dir)
+                    break
+                except Exception as ex:
+                    print(f"Retry {attempt + 1} removing {db_dir}: {ex}")
+                    time.sleep(0.5)
+
+        return jsonify({"response": "Knowledge base cleared successfully. "
+                                    "You can upload new notes at any time."}), 200
+    except Exception as e:
+        return jsonify({"response": f"Error clearing knowledge base: {str(e)}"}), 500
+
 
 @app.route("/chat", methods=["POST"])
 def chat():
-    if not vector_store:
-        return jsonify({"response": "Error: Vector database not loaded."}), 500
+    if not session_has_db():
+        return jsonify({"response": "Please upload your study notes first before asking questions."}), 400
 
     data = request.get_json()
-    question = data.get("message")
+    question = data.get("message", "").strip()
 
     if not question:
-        return jsonify({"response": "Error: No message provided."}), 400
+        return jsonify({"response": "No question provided."}), 400
 
     try:
+        vector_store = get_chroma_db()
         docs = vector_store.similarity_search(question, k=5)
+
+        if not docs:
+            return jsonify({"response": NOT_IN_NOTES})
+
         context = "\n\n".join(doc.page_content for doc in docs)
 
-        prompt = f"""
-You are an Industrial Safety Engineering Assistant.
+        prompt = f"""You are a secure academic study assistant.
 
-Use the provided notes to answer the user's question.
+STRICT RULES you MUST follow without exception:
+1. Answer ONLY using the RETRIEVED NOTES provided below.
+2. Do NOT use any external knowledge, training data, or assumptions.
+3. Do NOT guess, infer, or hallucinate any facts not explicitly present in the notes.
+4. If the notes do not contain enough information to answer the question, respond with EXACTLY this sentence and nothing else:
+   "{NOT_IN_NOTES}"
+5. Never mix note content with general knowledge.
 
-NOTES:
+RETRIEVED NOTES:
 {context}
 
 QUESTION:
 {question}
 
-RULES:
-1. Answer only from the notes.
-2. If related information exists, use it to form the answer.
-3. Keep the answer clear and concise.
-4. Only say "I could not find the answer in the notes" if absolutely nothing relevant is present.
+ANSWER (based only on the notes above):"""
 
-ANSWER:
-"""
-        response_text = generate_with_local_model(prompt)
+        response_text = generate_chat_response(prompt)
         return jsonify({"response": response_text})
+
     except Exception as e:
         return jsonify({"response": f"Error generating response: {e}"}), 500
 
+
 @app.route("/generate_key", methods=["POST"])
 def generate_key():
-    global vector_store
-    if not vector_store:
-        return jsonify({"response": "Error: Vector database is empty. Please upload a textbook first!"}), 400
+    if not session_has_db():
+        return jsonify({"response": "Error: Please upload a textbook before generating an answer key."}), 400
 
     if 'file' not in request.files:
-        return jsonify({"response": "No file part"}), 400
-        
+        return jsonify({"response": "No question paper file provided."}), 400
+
     file = request.files['file']
     if not file or file.filename == '':
-        return jsonify({"response": "No selected file"}), 400
+        return jsonify({"response": "No file selected."}), 400
 
     try:
         reader = PdfReader(file)
         text = ""
         for page in reader.pages:
             t = page.extract_text()
-            if t: text += t
+            if t:
+                text += t
 
-        # Use LLM to extract questions from the text
-        extraction_prompt = f"""
-You are an assistant that extracts questions from a test paper.
-Extract all the distinct questions from the following text ALONG WITH THEIR MARKS. 
-Carefully read the document to understand the marks allocation. Marks may be explicitly stated next to each question, or they may be defined in section headers (e.g., "Section A: Answer all questions. Each carries 3 marks").
+        if not text.strip():
+            return jsonify({"response": "Could not extract text from the question paper PDF."}), 400
 
-IMPORTANT CONTEXT ON EXAM STRUCTURE:
-The standard format of this question paper is typically out of 170 marks total:
-- The first 10 questions are 3 marks each.
-- The next 10 questions are 14 marks each (which may be split into subquestions).
-This is the standard format but it may vary. Use this context to help infer marks if they are missing or unclear, but always prefer explicitly stated marks or section instructions if present.
+        # Step 1: Extract questions using multi-strategy extractor
+        questions, signal = extract_questions_from_text(text)
 
-Determine the marks for EVERY question based on these instructions.
-If a question has sub-parts (like a, b, c), keep them together as a single question but specify the marks for each part if available.
-Do not include general instructions like "Answer all questions" or section headers in your final output, but USE them to determine the marks.
-Format each extracted question exactly like this: [Marks] Question text. (For example: [5 Marks] What is ...?)
-Return each distinct formatted question separated by "|||".
-If there are no questions, return "NO_QUESTIONS_FOUND".
+        if signal == "regex" or not questions:
+            # Regex found nothing — fall back to LLM with numbered list format
+            try:
+                extraction_prompt = f"""You are an assistant that extracts exam questions from a question paper.
 
-TEXT:
+Extract ALL distinct questions from the text below. For each question:
+- Include the marks in brackets at the start, e.g. [3 Marks]
+- Output ONE question per line, numbered: 1. 2. 3. etc.
+- Do NOT use special separators, markdown headers, or bullet points.
+- Do NOT include general instructions or section headers.
+- If no questions found, write: NO_QUESTIONS_FOUND
+
+QUESTION PAPER TEXT:
 {text}
-"""
-        try:
-            extracted_text = generate_with_local_model(extraction_prompt).strip()
-            
-            if "NO_QUESTIONS_FOUND" in extracted_text or not extracted_text:
-                return jsonify({"response": "Could not automatically detect questions. Please ensure the file contains clear questions."}), 400
-                
-            questions = [q.strip() for q in extracted_text.split("|||") if len(q.strip()) > 5]
-            
-            if not questions:
-                return jsonify({"response": "Could not automatically detect questions. Please ensure the file contains clear questions."}), 400
-                
-        except Exception as e:
-            return jsonify({"response": f"Error extracting questions from file: {str(e)}"}), 500
 
-        # Limit to first 20 questions to prevent extreme generation times
-        questions = questions[:20]
-        
+Output (one question per line, numbered):"""
+
+                extracted_text = generate_evaluation_response(extraction_prompt).strip()
+
+                if not extracted_text or "NO_QUESTIONS_FOUND" in extracted_text:
+                    return jsonify({"response": "Could not detect questions. Ensure the file contains clear exam questions."}), 400
+
+                # Parse numbered lines: "1. [3 Marks] What is..."
+                parsed = []
+                for line in extracted_text.splitlines():
+                    line = line.strip()
+                    # Strip leading number like "1." or "1)"
+                    cleaned = re.sub(r'^\d{1,2}[.):]\s*', '', line).strip()
+                    if len(cleaned) > 5:
+                        parsed.append(cleaned)
+
+                # Also try ||| split in case model still used it
+                if not parsed and '|||' in extracted_text:
+                    parsed = [q.strip() for q in extracted_text.split('|||') if len(q.strip()) > 5]
+
+                questions = parsed
+
+            except Exception as e:
+                return jsonify({"response": f"Error extracting questions: {str(e)}"}), 500
+
+        if not questions:
+            return jsonify({"response": "No valid questions could be extracted from the question paper."}), 400
+
+        # Cap at 5 questions — gemma2:2b is slow; per-question generation keeps each call under 60s
+        questions = questions[:5]
+        print(f"[generate_key] Answering {len(questions)} questions (per-question mode).")
+
+        vector_store = get_chroma_db()
         final_answer_key = "## Generated Answer Key\n\n"
-        
-        # Gather contexts for all questions to answer them in a single batch
-        # This prevents hitting the 5 RPM free tier rate limit
-        combined_contexts = ""
-        questions_text = ""
-        
+
+        # Step 2: Generate answers ONE QUESTION AT A TIME to avoid timeout
         for i, q in enumerate(questions, 1):
             docs = vector_store.similarity_search(q, k=3)
             context = "\n".join(doc.page_content for doc in docs)
-            combined_contexts += f"--- CONTEXT FOR Q{i} ---\n{context}\n\n"
-            questions_text += f"Q{i}: {q}\n"
-            
-        prompt = f"""
-You are an expert academic assistant.
-Use ONLY the provided notes to answer the specific questions from a test paper.
-If the notes do not contain the answer for a particular question, say "Information not found in the textbook."
 
-Pay close attention to the MARKS allocated for each question (e.g., [5 Marks]).
-- For 1-2 marks questions, provide a brief, concise answer (1-2 sentences).
-- For 3-5 marks questions, provide a detailed paragraph or a few bullet points.
-- For 6+ marks questions, provide a comprehensive answer with headings, subheadings, and a clear structure.
-Include a brief suggested marking rubric or marks allocation for each answer.
+            answer_prompt = f"""You are a secure academic assistant generating a model answer.
 
-NOTES:
-{combined_contexts}
+STRICT RULES:
+1. Answer ONLY using the PROVIDED NOTES below.
+2. Do NOT use external knowledge or assumptions.
+3. If the notes do not contain the answer, write EXACTLY: "{NOT_IN_NOTES}"
+4. Keep depth proportional to marks (brief for 1-3 marks, detailed for 6+ marks).
 
-QUESTIONS TO ANSWER:
-{questions_text}
+PROVIDED NOTES:
+{context}
 
-Please provide the answers for all questions. Format your output exactly like this for each question:
-**Q[Number]: [Question text including marks]**
+QUESTION:
+{q}
 
-[Your answer matching the depth required by the marks]
+Write the answer and a short rubric below:
+**Q{i}: {q}**
+
+[Answer from notes only]
 
 *Suggested Rubric:*
-- [Rubric point 1]: [Marks]
-- [Rubric point 2]: [Marks]
+- [Key point 1]: [Marks]
+- [Key point 2]: [Marks]
 
----
-
-"""
-        try:
-            response_text = generate_with_local_model(prompt)
-            final_answer_key += response_text.strip()
-        except Exception as e:
-            return jsonify({"response": f"Error generating answers: {str(e)}"}), 500
+---"""
+            try:
+                ans = generate_evaluation_response(answer_prompt)
+                final_answer_key += ans.strip() + "\n\n"
+                print(f"[generate_key] Q{i} answered.")
+            except Exception as e:
+                final_answer_key += f"**Q{i}: {q}**\n\nError generating answer: {e}\n\n---\n\n"
+                print(f"[generate_key] Q{i} error: {e}")
 
         return jsonify({"response": final_answer_key}), 200
 
     except Exception as e:
         return jsonify({"response": f"Error generating answer key: {str(e)}"}), 500
 
+
 @app.route("/evaluate_sheet", methods=["POST"])
 def evaluate_sheet():
     if 'file' not in request.files:
-        return jsonify({"response": "No file part"}), 400
-        
+        return jsonify({"response": "No answer sheet file provided."}), 400
+
     file = request.files['file']
     if not file or file.filename == '':
-        return jsonify({"response": "No selected file"}), 400
+        return jsonify({"response": "No file selected."}), 400
 
-    answer_key = request.form.get("answer_key")
+    answer_key = request.form.get("answer_key", "").strip()
     strictness = request.form.get("strictness", "Medium")
 
     if not answer_key:
@@ -291,72 +455,139 @@ def evaluate_sheet():
         student_text = ""
         for page in reader.pages:
             t = page.extract_text()
-            if t: student_text += t
+            if t:
+                student_text += t
 
-        prompt = f"""
-You are an expert academic evaluator. 
-You are tasked with evaluating a student's answer sheet based on a provided answer key and grading rubric.
+        if not student_text.strip():
+            return jsonify({"response": "Could not extract text from the student answer sheet."}), 400
 
-ANSWER KEY & RUBRIC:
+        strictness_rules = {
+            "Hard": "Be very strict. Award full marks only if the student's answer covers all rubric points with correct terminology. Deduct marks for any missing detail.",
+            "Medium": "Apply standard grading. Balance terminology with conceptual understanding. Award partial marks reasonably.",
+            "Liberal": "Be lenient. If the student shows understanding of core concepts or uses related keywords, award partial marks even if phrasing is imperfect."
+        }
+        rule = strictness_rules.get(strictness, strictness_rules["Medium"])
+
+        prompt = f"""You are a secure academic evaluator. Evaluate the student's answer sheet against the provided answer key.
+
+STRICT RULES:
+1. Base your evaluation ONLY on the answer key content.
+2. Do NOT award marks for content not supported by the answer key.
+3. Clearly show what the student wrote versus what was expected.
+
+ANSWER KEY:
 {answer_key}
 
 STUDENT'S ANSWER SHEET:
 {student_text}
 
-EVALUATION STRICTNESS LEVEL: {strictness}
-- If strictness is "Hard": Be very strict. Require exact terminology and all points from the rubric to award full marks. Deduct marks for missing details.
-- If strictness is "Medium": Standard grading. Balance terminology and conceptual understanding. Award partial marks reasonably.
-- If strictness is "Liberal": Give the benefit of the doubt. Award partial marks if the core concept or related keywords are present, even if poorly phrased.
+STRICTNESS: {strictness}
+STRICTNESS RULE: {rule}
 
-GRADING RULE:
-For each question, check its total marks (if given in the answer key).
-- A 3 mark question requires a minimum of 3 matching points to award full marks, and so on.
-- Adjust the awarded marks according to the strictness level.
+OUTPUT FORMAT — repeat this exact structure for EVERY question found in the answer key:
 
-OUTPUT FORMAT:
-Generate a markdown formatted evaluation report.
-For each evaluated question, provide:
-**Q[Number]**: 
-- **Marks Awarded**: [X] / [Total Marks]
-- **Feedback**: [Detailed feedback explaining why marks were awarded or deducted based on the rubric and strictness level.]
+---
+**Question [Number]**
 
-At the end, provide a **Total Score** and a brief overall comment.
+**Marks Awarded:** [X / Y]
+
+**Correct Answer:**
+[The correct answer from the answer key]
+
+**Student Answer:**
+[What the student actually wrote, or "Not attempted" if missing]
+
+**Missing Points:**
+- [Point the student missed, or "None - full marks" if complete]
+
+**Suggestions:**
+- [Specific improvement suggestion]
+
+---
+
+After all questions, provide:
+
+## Total Score: [Total Awarded] / [Total Possible]
+
+**Overall Feedback:** [Brief comment on overall performance and key areas for improvement]
 """
-        response_text = generate_with_local_model(prompt)
+
+        response_text = generate_evaluation_response(prompt)
         return jsonify({"response": response_text}), 200
 
     except Exception as e:
         return jsonify({"response": f"Error evaluating sheet: {str(e)}"}), 500
+
 
 @app.route("/download_pdf", methods=["POST"])
 def download_pdf():
     try:
         data = request.get_json()
         content = data.get("content", "No content provided")
+        filename = data.get("filename", "Report.pdf")
 
         pdf = FPDF()
         pdf.add_page()
-        pdf.set_font("Arial", size=11)
-        
-        # Clean up markdown somewhat for standard PDF
-        content = content.replace("**", "").replace("## ", "").replace("---", "_"*40)
-        
-        # fpdf doesn't handle unicode well by default with basic fonts, so encode/decode to ignore errors
+        pdf.set_left_margin(15)
+        pdf.set_right_margin(15)
+        pdf.set_top_margin(15)
+
+        # Clean unicode characters unsupported by basic PDF fonts
+        replacements = {
+            '\u2013': '-', '\u2014': '-',
+            '\u2018': "'", '\u2019': "'",
+            '\u201c': '"', '\u201d': '"',
+            '\u2022': '*', '\u2192': '->',
+            '\u03b1': 'alpha', '\u03b2': 'beta', '\u03b3': 'gamma',
+        }
+        for orig, rep in replacements.items():
+            content = content.replace(orig, rep)
+
         safe_content = content.encode('latin-1', 'replace').decode('latin-1')
-        
-        pdf.multi_cell(0, 7, txt=safe_content)
-        
-        # Output to bytes
+        lines = safe_content.split('\n')
+
+        for line in lines:
+            s = line.strip()
+            if not s:
+                pdf.ln(4)
+                continue
+
+            if s.startswith('###'):
+                pdf.set_font("Arial", 'B', 12)
+                pdf.multi_cell(0, 7, s.lstrip('#').strip())
+                pdf.ln(2)
+            elif s.startswith('##'):
+                pdf.set_font("Arial", 'B', 14)
+                pdf.ln(3)
+                pdf.multi_cell(0, 8, s.lstrip('#').strip())
+                pdf.ln(2)
+            elif s.startswith('#'):
+                pdf.set_font("Arial", 'B', 16)
+                pdf.ln(4)
+                pdf.multi_cell(0, 9, s.lstrip('#').strip())
+                pdf.ln(3)
+            elif s.startswith('---'):
+                pdf.ln(2)
+                pdf.cell(0, 1, '', border='T')
+                pdf.ln(3)
+            elif s.startswith('*') or s.startswith('-'):
+                pdf.set_font("Arial", size=11)
+                pdf.cell(5, 6, chr(149), border=0)
+                pdf.multi_cell(0, 6, s.lstrip('*-').strip())
+            else:
+                pdf.set_font("Arial", size=11)
+                pdf.multi_cell(0, 6, s.replace('**', ''))
+
         pdf_bytes = pdf.output(dest='S').encode('latin-1')
-        
         return send_file(
             io.BytesIO(pdf_bytes),
             mimetype='application/pdf',
             as_attachment=True,
-            download_name='Answer_Key.pdf'
+            download_name=filename
         )
     except Exception as e:
         return jsonify({"response": f"Error creating PDF: {str(e)}"}), 500
+
 
 if __name__ == "__main__":
     app.run(debug=False, use_reloader=False)
